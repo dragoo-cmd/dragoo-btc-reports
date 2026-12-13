@@ -57,7 +57,8 @@ def calendar(now, errors):
   count=0
   try:
    raw=get(url,timeout=15).decode('utf-8','replace')
-   for row in re.findall(r'<tr\b[^>]*>(.*?)</tr>',raw,re.S|re.I):
+   for row in re.findall(r'<tr\b[^>]*>(.*?)</tr>|<article\b[^>]*>(.*?)</article>',raw,re.S|re.I):
+    row=' '.join(row)
     text=' '.join(html.unescape(re.sub('<[^>]+>',' ',row)).split())
     if not re.search(pattern,text,re.I): continue
     dates=re.findall(r'\b(?:January|February|March|April|May|June|July|August|September|October|November|December) \d{1,2},? 20\d{2}\b|\b\d{1,2} (?:January|February|March|April|May|June|July|August|September|October|November|December) 20\d{2}\b|\b\d{1,2}/\d{1,2}/20\d{2}\b',text,re.I)
@@ -70,7 +71,7 @@ def calendar(now, errors):
     events.append(dict(date=day.isoformat(),title=title,source=source,link=url,status='Zaplanowane',importance='wysokie',analysis='Wpływ zależy od odchylenia od oczekiwań rynku.'))
     count+=1
    print('Calendar',source,'parsed:',count)
-   if not count: errors.append(source+' calendar: brak rozpoznanych terminów w oknie 30 dni')
+   if not count: errors.append(source+' calendar: 0 terminów; brak wydarzeń lub niezgodny format źródła')
   except Exception as e: errors.append(source+' calendar: '+type(e).__name__)
  return sorted(events,key=lambda e:e['date'])[:100]
 
@@ -282,8 +283,7 @@ def main():
     e['importance']='wysokie'; e['analysis']='Ocena regułowa: odczyt powyżej oczekiwań może zwiększyć presję spadkową; poniżej oczekiwań może wspierać BTC.'
   e['id']=i
   e['importance_score']={'wysokie':8,'średnie':5,'niskie':2}.get(e.get('importance','').lower())
- print('ENGINE 1.6 | news:',len(news),'events:',len(events),'errors:',errors)
- snapshot=dict(events=events,events_status='Silnik 1.6: kalendarze BLS/FED/BEA/EBC oraz zapowiedzi z wiadomości. Horyzont 30 dni. Brak wpisów nie oznacza braku wydarzeń. Model: '+str(model)+'; błędy źródeł: '+('; '.join(errors) or 'brak')+'',schema=1,date=now.isoformat(),price=price,candles=candles,scenarios=scenarios,summary=ai['summary'],news=news,errors=errors,model=model)
+ snapshot=dict(events=events,events_status='Silnik 1.6.1: kalendarze BLS/FED/BEA/EBC oraz zapowiedzi z wiadomości. Horyzont 30 dni. Brak wpisów nie oznacza braku wydarzeń. Model: '+str(model)+'; błędy źródeł: '+('; '.join(errors) or 'brak')+'',schema=1,date=now.isoformat(),price=price,candles=candles,scenarios=scenarios,summary=ai['summary'],news=news,errors=errors,model=model)
  snapshot.update(intelligence(ai, now, price, candles, news))
  snapshot['news']=[n for n in news if n.get('importance_score',0)>=5 and n.get('analysis') and n.get('impact') in ('wzrostowy','spadkowy','neutralny')]
  snapshot['news'].sort(key=lambda n:n.get('importance_score',0),reverse=True)
@@ -317,7 +317,9 @@ def main():
   if 0<=days<=1 and e.get('status')=='Zaplanowane' and (e.get('importance_score') or 0)>=8:
    snapshot['alerts'].append(f'Ważne wydarzenie: {e["title"]} • {e["date"]}')
  snapshot['gold']=gold_market(now,events,model,key,errors)
+ snapshot['gold']['errors']=[e for e in errors if 'Gold' in e or 'XAU' in e]
  snapshot['correlations']=correlations(candles,snapshot['gold'].get('candles',[]))
+ print('ENGINE 1.6.1 | news:',len(news),'events:',len(events),'errors:',errors)
  Path('snapshot.json').write_text(json.dumps(snapshot,ensure_ascii=False,allow_nan=False),encoding='utf-8')
 def predictive(ai,now,price,news,events,min_move=3):
  out=[]
@@ -375,14 +377,18 @@ def intelligence(ai, now, price, candles, news, asset="btc"):
   if not any(h.get('issued')==now.date().isoformat() and h.get('days')==f['days'] for h in history):
    history.append(dict(f,issued=now.date().isoformat(),target=(now.date()+datetime.timedelta(days=f['days'])).isoformat()))
  history=history[-2000:]; evaluated=[h['error_pct'] for h in history if 'error_pct' in h]
- return dict(engine='1.6',scores=scores,score=round(total) if coverage==100 else None,score_coverage=coverage,ai_forecasts=forecasts,forecast_history=history,accuracy={'count':len(evaluated),'mape':round(statistics.mean(evaluated),2) if evaluated else None})
+ return dict(engine='1.6.1',scores=scores,score=round(total) if coverage==100 else None,score_coverage=coverage,ai_forecasts=forecasts,forecast_history=history,accuracy={'count':len(evaluated),'mape':round(statistics.mean(evaluated),2) if evaluated else None})
 
 
 def correlations(btc,gold):
- def returns(rows):
-  rows=sorted(rows); return {datetime.datetime.fromtimestamp(b[0],datetime.timezone.utc).date():math.log(b[4]/a[4]) for a,b in zip(rows,rows[1:]) if a[4]>0 and b[4]>0 and b[0]-a[0]==86400}
- a,b=returns(btc),returns(gold); days=sorted(a.keys()&b.keys())[-60:]
- return {'btc_gold':round(statistics.correlation([a[d] for d in days],[b[d] for d in days]),3) if len(days)>=10 and len(set(a[d] for d in days))>1 and len(set(b[d] for d in days))>1 else None,'samples':len(days)}
+ def closes(rows):
+  return {datetime.datetime.fromtimestamp(r[0],datetime.timezone.utc).date():r[4] for r in sorted(rows) if r[4]>0}
+ a,b=closes(btc),closes(gold); days=sorted(a.keys()&b.keys()); result={}
+ for n in (7,30,60,90):
+  dates=[d for d in days if (days[-1]-d).days<=n] if days else []
+  x=[math.log(a[v]/a[u]) for u,v in zip(dates,dates[1:])]; y=[math.log(b[v]/b[u]) for u,v in zip(dates,dates[1:])]
+  result[str(n)]={'btc_gold':round(statistics.correlation(x,y),3) if len(x)>=4 and len(set(x))>1 and len(set(y))>1 else None,'samples':len(x)}
+ return dict(result['60'],windows=result)
 
 def gold_market(now,events,model,key,errors):
  out=dict(date=now.isoformat(),price=None,candles=[],scenarios=[],ai_forecasts=[],news=[],predictive=[],scores={},events=events,summary='Brak analizy złota',metrics={},alerts=[])
@@ -397,7 +403,30 @@ def gold_market(now,events,model,key,errors):
   if not math.isfinite(price) or price<=0 or len(rows)<10: raise ValueError('invalid gold quote')
   out.update(price=price,candles=rows,quote_date=datetime.datetime.fromtimestamp(stamp,datetime.timezone.utc).isoformat(),quote_source='Yahoo Finance XAUUSD=X',stale=now.timestamp()-stamp>7200)
  except Exception as e:
-  errors.append('XAU/USD: '+type(e).__name__); return out
+  errors.append('XAU/USD Yahoo: '+str(e)[:160])
+  try:
+   import csv,io
+   raw=get('https://stooq.com/q/d/l/?s=xauusd&i=d',timeout=20).decode('utf-8-sig')
+   rows=[]
+   for r in csv.DictReader(io.StringIO(raw)):
+    t=datetime.datetime.fromisoformat(r['Date']).replace(tzinfo=datetime.timezone.utc).timestamp()
+    vals=[float(r[k]) for k in ('Low','High','Open','Close')]
+    if all(math.isfinite(v) and v>0 for v in vals): rows.append([int(t),*vals,0])
+   rows=sorted(rows)[-200:]
+   if len(rows)<10: raise ValueError('insufficient daily data')
+   stamp=rows[-1][0]; price=rows[-1][4]
+   out.update(price=price,candles=rows,quote_date=datetime.datetime.fromtimestamp(stamp,datetime.timezone.utc).isoformat(),quote_source='Stooq XAU/USD — dzienne zamknięcie',stale=True)
+  except Exception as e2:
+   errors.append('XAU/USD Stooq: '+str(e2)[:160])
+   try:
+    old=json.loads(Path('snapshot.json').read_text()).get('gold',{})
+    if old.get('price') and old.get('candles'):
+     for k in ('price','candles','quote_date','quote_source'): out[k]=old.get(k)
+     out['stale']=True
+   except (OSError,ValueError): pass
+   print('Gold: unavailable; cached:',bool(out.get('price')))
+   return out
+ print('Gold source:',out.get('quote_source'),'rows:',len(rows),'stale:',out.get('stale'))
  try:
   feed=ET.fromstring(get('https://news.google.com/rss/search?'+urlencode({'q':'gold price central bank gold ETF real yields dollar when:7d','hl':'en-US','gl':'US','ceid':'US:en'}),timeout=15))
   for i,item in enumerate(feed.findall('.//item')[:25]):
