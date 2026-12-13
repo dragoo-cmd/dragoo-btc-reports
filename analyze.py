@@ -323,7 +323,8 @@ def main():
  snapshot['gold']['errors']=[e for e in errors if 'Gold' in e or 'XAU' in e]
  snapshot['correlations']=correlations([r for r in candles if r[0]//86400<int(now.timestamp())//86400],snapshot['gold'].get('candles',[]))
  snapshot['correlations']['history_source']=snapshot['gold'].get('history_source')
- print('ENGINE 1.6.6 | news:',len(news),'events:',len(events),'errors:',errors)
+ snapshot['energy']=energy_market(now,previous,errors)
+ print('ENGINE 1.7.1 | news:',len(news),'events:',len(events),'errors:',errors)
  Path('snapshot.json').write_text(json.dumps(snapshot,ensure_ascii=False,allow_nan=False),encoding='utf-8')
 def predictive(ai,now,price,news,events,min_move=3):
  out=[]
@@ -539,6 +540,92 @@ def gold_market(now,events,model,key,errors):
   print('Gold forecasts accepted:',len(out.get('ai_forecasts',[])),'proxy:',proxy)
   if rows and not out.get('history_proxy') and not out.get('stale',True) and now.weekday()<5 and rows[-1][0]>=now.timestamp()-4*86400: out['predictive']=predictive(ai,now,price,out['news'],events,min_move=1)
  except Exception as e: errors.append('Gold AI: '+type(e).__name__)
+ return out
+
+
+def retail_prices(now, previous, errors):
+ import io, zipfile
+ from urllib.parse import quote
+ url='https://energy.ec.europa.eu/document/download/264c2d0f-f161-4ea3-a777-78faae59bea0_en?filename=Weekly%20Oil%20Bulletin%20Weekly%20prices%20with%20Taxes%20-%202024-02-19.xlsx'
+ ns='{http://schemas.openxmlformats.org/spreadsheetml/2006/main}'
+ def norm(v): return re.sub(r'[^a-z0-9]+',' ',str(v).lower()).strip()
+ def dateval(v):
+  if isinstance(v,(int,float)) and 40000<v<60000: return datetime.date(1899,12,30)+datetime.timedelta(days=int(v))
+  for fmt in ('%Y-%m-%d','%d/%m/%Y','%d.%m.%Y','%d-%m-%Y','%d/%m/%y','%d %B %Y'):
+   for token in [str(v).strip(),*re.findall(r'\d{4}-\d{2}-\d{2}|\d{1,2}[./-]\d{1,2}[./-]\d{2,4}',str(v))]:
+    try: return datetime.datetime.strptime(token,fmt).date()
+    except ValueError: pass
+ def parse(raw):
+  with zipfile.ZipFile(io.BytesIO(raw)) as z:
+   strings=[]
+   if 'xl/sharedStrings.xml' in z.namelist(): strings=[''.join(t.text or '' for t in x.iter(ns+'t')) for x in ET.fromstring(z.read('xl/sharedStrings.xml'))]
+   for name in z.namelist():
+    if not re.fullmatch(r'xl/worksheets/sheet\d+\.xml',name): continue
+    rows=[]
+    for row in ET.fromstring(z.read(name)).iter(ns+'row'):
+     cells={}
+     for c in row.findall(ns+'c'):
+      col=re.match('[A-Z]+',c.get('r','')); v=c.findtext(ns+'v'); typ=c.get('t')
+      if not col: continue
+      if typ=='s' and v is not None: v=strings[int(v)]
+      elif typ=='inlineStr': v=''.join(t.text or '' for t in c.iter(ns+'t'))
+      elif v is not None:
+       try: v=float(v)
+       except ValueError: pass
+      if v is not None: cells[col.group()]=v
+     rows.append(cells)
+    for i,row in enumerate(rows):
+     if not any(norm(v) in ('poland','pl','polska') for v in row.values()): continue
+     headers={}
+     for r in rows[:i]:
+      for col,v in r.items(): headers[col]=headers.get(col,'')+' '+norm(v)
+     petrol=[c for c,h in headers.items() if re.search(r'euro ?super|gasoline|petrol',h) and '95' in h]
+     diesel=[c for c,h in headers.items() if 'diesel' in h]
+     if len(petrol)!=1 or len(diesel)!=1: continue
+     dates=[d for r in rows[:i] for v in r.values() if (d:=dateval(v)) and 0<=(now.date()-d).days<=31]
+     if not dates: continue
+     d=max(dates); vals=[float(row[c]) for c in (petrol[0],diesel[0])]
+     if all(500<v<3500 for v in vals): return d,vals
+  raise ValueError('Nie rozpoznano daty, Polski lub kolumn EUR/1000 l')
+ old=previous.get('energy',{}).get('fuels',{})
+ try:
+  d,vals=parse(get(url,timeout=25))
+  start=d-datetime.timedelta(days=7)
+  fx=json.loads(get(f'https://api.nbp.pl/api/exchangerates/rates/a/eur/{start}/{d}/?format=json',timeout=15))['rates'][-1]
+  rate=float(fx['mid']); result={}
+  for fuel,v in zip(('Pb95','Diesel'),vals):
+   price=round(v*rate/1000,3); hist=dict(old.get(fuel,{}).get('history',[])); hist[d.isoformat()]=price
+   history=sorted(hist.items())[-260:]; prior=[x[1] for x in history if x[0]<d.isoformat()]
+   result[fuel]=dict(price=price,date=d.isoformat(),source='Komisja Europejska / NBP — przeliczenie EUR na PLN',fx_date=fx['effectiveDate'],frequency='weekly',stale=(now.date()-d).days>10,history=history,change_pln=round(price-prior[-1],3) if prior else None,forecasts=[])
+  print('Retail EU:',d,'PLN/l:',[(k,v['price']) for k,v in result.items()]); return result
+ except Exception as e:
+  errors.append('Retail EU: '+str(e)[:160]); print('Retail EU failed:',str(e)[:160]); return {f:dict(old.get(f,{}),stale=True,forecasts=[]) for f in ('Pb95','Diesel')}
+
+def energy_market(now, previous, errors):
+ import csv, io
+ out={'date':now.isoformat(),'oil':{},'fuels':{},'settings':{'probability':70,'change_pln':0.10,'litres':60,'fuels':['Pb95','Diesel']},'mode':'observation','alerts':[]}
+ for name,series in [('Brent','DCOILBRENTEU'),('WTI','DCOILWTICO')]:
+  url='https://fred.stlouisfed.org/graph/fredgraph.csv?id='+series
+  try:
+   rows=[]
+   for r in csv.DictReader(io.StringIO(get(url,timeout=15).decode('utf-8-sig'))):
+    try:
+     d=datetime.date.fromisoformat(r.get('observation_date') or r.get('DATE')); v=float(r[series])
+     if math.isfinite(v) and d<=now.date(): rows.append([d.isoformat(),v])
+    except (ValueError,TypeError,KeyError): continue
+   rows=sorted(dict(rows).items())[-260:]
+   if not rows: raise ValueError('empty series')
+   d,v=rows[-1]; p=rows[-2][1] if len(rows)>1 else None
+   out['oil'][name]=dict(price=v,date=d,source='FRED / EIA — dzienna cena spot',history=rows,change_pct=100*(v/p-1) if p else None,stale=(now.date()-datetime.date.fromisoformat(d)).days>4)
+  except Exception as e:
+   errors.append('Energy '+name+': '+type(e).__name__)
+   cached=previous.get('energy',{}).get('oil',{}).get(name,{})
+   out['oil'][name]=dict(cached,stale=True)
+ # Optional observed retail dataset: daily national average, gross PLN/l, publication date.
+ # No interpolation of weekly data and no substitution of wholesale prices.
+ out['fuels']=retail_prices(now,previous,errors)
+ out['status']='Tryb obserwacji. Brak zweryfikowanych dziennych cen detalicznych; prognozy i alerty wyłączone.'
+ print('Energy oil:',[(k,v.get('date')) for k,v in out['oil'].items()],'retail alerts: disabled')
  return out
 
 if __name__=='__main__': main()
