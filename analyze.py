@@ -158,7 +158,7 @@ def main():
   'ETF, on-chain, geopolityki ani prawdopodobieństw. Scenariusze statystyczne nie są '
   'prognozą AI. Dodaj pole events: lista obiektów id, title (polski), analysis (warunki '
   'wzrostu i spadku BTC oraz niepewność), importance (wysokie/średnie/niskie). Oceniaj '
-  'Nie zmieniaj tożsamości wydarzenia ani jego źródła. Tłumacz wszystkie tytuły wiadomości. Oceniaj tylko przekazane wydarzenia. Dodaj news_events: lista obiektów news_id, title, date '
+  'Oceń każde oficjalne wydarzenie, także PPI, CPI i decyzje stóp. Nie zmieniaj tożsamości wydarzenia ani jego źródła. Tłumacz wszystkie tytuły wiadomości. Oceniaj tylko przekazane wydarzenia. Dodaj news_events: lista obiektów news_id, title, date '
   '(YYYY-MM-DD wyłącznie jeśli jawnie wynika z wiadomości, inaczej pusty tekst), '
   'evidence (dosłowny fragment tytułu lub opisu potwierdzający przyszłe wydarzenie), '
   'analysis (mechanizm wpływu i warunki wzrostu/spadku), importance, status (zapowiedź '
@@ -170,7 +170,7 @@ def main():
   'Każda wartość to obiekt score (liczba całkowita -2 do 2 lub null), reason i news_ids. '
   'Brak danych oznacza null, nie zero. Dodaj forecasts: lista dla 7,30,90,180,365 dni, '
   'każdy obiekt days, bear, base, bull (ceny USD), p_bear, p_base, p_bull (procenty), reason. '
-  'Prawdopodobieństwa to subiektywne szacunki, nie skalibrowane. '
+  'Ceny prognozuj niezależnie od scenariuszy statystycznych, uwzględnij makro, przepływy i ryzyko. Uzasadnij zmianę ceny bazowej. Prawdopodobieństwa to subiektywne szacunki, nie skalibrowane. '
   'Dodaj predictive: lista obiektów direction (up/down), start i end (ISO 8601 UTC), '
   'probability (0–100), move_pct (dodatnia wielkość ruchu od aktualnej ceny), reason (jedno zdanie), event_id lub news_id. '
   'Dla alertu 24h oszacuj prawdopodobieństwo osiągnięcia ruchu co najmniej 3% od ceny raportu w ciągu 24h. '
@@ -206,7 +206,7 @@ def main():
 
  official_events=list(events)
  # Independent headline radar: candidates, not verified scheduled events.
- if True:
+ if False:
   pattern=r"\b(?:plans? to|set to|scheduled|expected to|will vote|will meet|will announce|upcoming|to announce|to meet|to vote|to launch|to buy|to sell|deadline|due to release)\b"
   for n in news:
    if re.search(pattern,n['title'],re.I) and '?' not in n['title'] and not re.search(r'what happened|previously|last year',n['title'],re.I):
@@ -235,14 +235,19 @@ def main():
   except (ValueError,TypeError): date=''
   if not isinstance(e.get('title'),str): continue
   events.append(dict(date=date or 'Termin nieustalony',title=e['title'],source=n['source'],link=n['link'],status='Zapowiedź medialna – do weryfikacji',importance=str(e.get('importance','Nieocenione')),analysis=str(e.get('analysis',''))+' | Dowód: '+evidence))
- events=list({(e['link'],e['date'],e['title']):e for e in events}.values())
+ events=list({(e['link'],e['date']):e for e in events}.values())
  events.sort(key=lambda e:e['date'])
  for i,e in enumerate(events):
+  if e.get('status')=='Zaplanowane' and not e.get('importance') or e.get('status')=='Zaplanowane' and e.get('importance')=='Nieocenione':
+   if re.search(r'PPI|CPI|cen producentów|cen konsumpcyjnych|FOMC|stóp procentowych',e['title'],re.I):
+    e['importance']='wysokie'; e['analysis']='Ocena regułowa: odczyt powyżej oczekiwań może zwiększyć presję spadkową; poniżej oczekiwań może wspierać BTC.'
   e['id']=i
   e['importance_score']={'wysokie':8,'średnie':5,'niskie':2}.get(e.get('importance','').lower())
- print('ENGINE 1.4 | news:',len(news),'events:',len(events),'errors:',errors)
- snapshot=dict(events=events,events_status='Silnik 1.4: kalendarze BLS/FED oraz zapowiedzi z wiadomości. Horyzont 365 dni i terminy nieustalone. Brak wpisów nie oznacza braku wydarzeń. Model: '+str(model)+'; błędy źródeł: '+('; '.join(errors) or 'brak')+'',schema=1,date=now.isoformat(),price=price,candles=candles,scenarios=scenarios,summary=ai['summary'],news=news,errors=errors,model=model)
+ print('ENGINE 1.5 | news:',len(news),'events:',len(events),'errors:',errors)
+ snapshot=dict(events=events,events_status='Silnik 1.5: kalendarze BLS/FED oraz zapowiedzi z wiadomości. Horyzont 365 dni i terminy nieustalone. Brak wpisów nie oznacza braku wydarzeń. Model: '+str(model)+'; błędy źródeł: '+('; '.join(errors) or 'brak')+'',schema=1,date=now.isoformat(),price=price,candles=candles,scenarios=scenarios,summary=ai['summary'],news=news,errors=errors,model=model)
  snapshot.update(intelligence(ai, now, price, candles, news))
+ snapshot['news']=[n for n in news if n.get('importance_score',0)>=5 and n.get('analysis') and n.get('impact') in ('wzrostowy','spadkowy','neutralny')]
+ snapshot['news'].sort(key=lambda n:n.get('importance_score',0),reverse=True)
  snapshot['predictive']=predictive(ai,now,price,news,official_events)
  snapshot['metrics']=market_metrics
  snapshot['alerts']=[]
@@ -265,7 +270,7 @@ def main():
   old=json.loads(Path('snapshot.json').read_text())
   a,b=old.get('score'),snapshot.get('score')
   if isinstance(a,(int,float)) and isinstance(b,(int,float)) and abs(b-a)>=20:
-   snapshot['alerts'].append(f'Zmiana Intelligence Score: {a} → {b}')
+   snapshot['alerts'].append(f'Zmiana wskaźnika kondycji rynku: {a} → {b}')
  except (OSError,ValueError): pass
  for e in events:
   try: days=(datetime.date.fromisoformat(e['date'])-now.date()).days
@@ -327,6 +332,6 @@ def intelligence(ai, now, price, candles, news):
   if not any(h.get('issued')==now.date().isoformat() and h.get('days')==f['days'] for h in history):
    history.append(dict(f,issued=now.date().isoformat(),target=(now.date()+datetime.timedelta(days=f['days'])).isoformat()))
  history=history[-2000:]; evaluated=[h['error_pct'] for h in history if 'error_pct' in h]
- return dict(engine='1.4',scores=scores,score=round(total) if coverage==100 else None,score_coverage=coverage,ai_forecasts=forecasts,forecast_history=history,accuracy={'count':len(evaluated),'mape':round(statistics.mean(evaluated),2) if evaluated else None})
+ return dict(engine='1.5',scores=scores,score=round(total) if coverage==100 else None,score_coverage=coverage,ai_forecasts=forecasts,forecast_history=history,accuracy={'count':len(evaluated),'mape':round(statistics.mean(evaluated),2) if evaluated else None})
 
 if __name__=='__main__': main()
