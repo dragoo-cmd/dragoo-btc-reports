@@ -5,11 +5,11 @@ from concurrent.futures import ThreadPoolExecutor
 from email.utils import parsedate_to_datetime
 from html.parser import HTMLParser
 
-def get(url,payload=None,key=None):
+def get(url,payload=None,key=None,timeout=40):
  h={'User-Agent':'DRAGOO-BTC/0.5','Accept':'*/*'}
  if key: h['x-goog-api-key']=key
  if payload is not None: h['Content-Type']='application/json'
- with urllib.request.urlopen(urllib.request.Request(url,data=json.dumps(payload).encode() if payload is not None else None,headers=h),timeout=40) as r: return r.read()
+ with urllib.request.urlopen(urllib.request.Request(url,data=json.dumps(payload).encode() if payload is not None else None,headers=h),timeout=timeout) as r: return r.read()
 
 def calendar(now, errors):
  events=[]
@@ -95,33 +95,37 @@ def main():
  ) +json.dumps(dict(price=price,news=news,scenarios=scenarios,events=events),ensure_ascii=False)
  # Discover models available to this API key rather than assuming a retired model.
  ai=None; model=None
+ names=[]
+ preferred=os.getenv('GEMINI_MODEL','').strip()
+ if preferred: names.append('models/'+preferred.removeprefix('models/'))
  try:
-  models=[]; url='https://generativelanguage.googleapis.com/v1beta/models?pageSize=100'
-  while url:
-   page=json.loads(get(url,key=key)); models.extend(page.get('models',[]))
-   token=page.get('nextPageToken'); url='https://generativelanguage.googleapis.com/v1beta/models?pageSize=100&pageToken='+token if token else None
-  names=[m['name'] for m in models if 'generateContent' in m.get('supportedGenerationMethods',[]) and 'flash' in m['name'] and not any(x in m['name'] for x in ('image','audio','tts','live','embedding','robotics','omni'))]
-  preferred=os.getenv('GEMINI_MODEL',''); preferred='models/'+preferred.removeprefix('models/') if preferred else ''
-  names.sort(key=lambda n:(n==preferred,n.endswith('/gemini-2.5-flash'),not any(x in n for x in ('preview','experimental','exp-')), 'lite' not in n,n),reverse=True)
-  for candidate in names[:4]:
-   try:
-    r=json.loads(get('https://generativelanguage.googleapis.com/v1beta/'+candidate+':generateContent',{'contents':[{'parts':[{'text':prompt}]}],'generationConfig':{'responseMimeType':'application/json'}},key))
-    raw=''.join(p.get('text','') for p in r['candidates'][0]['content']['parts'] if not p.get('thought'))
-    result=json.loads(raw)
-    if not isinstance(result.get('summary'),str) or not result['summary'].strip(): raise ValueError('Missing summary')
-    ai=result; model=candidate; print('Gemini model:',model); break
-   except urllib.error.HTTPError as e:
-    errors.append(candidate+': HTTP '+str(e.code)); print(errors[-1])
-    if e.code in (401,403): break
-   except (ValueError,KeyError,IndexError,TypeError) as e:
-    errors.append(candidate+': '+type(e).__name__)
-  if not names: errors.append('Gemini: no compatible Flash models')
- except Exception as e:
-  errors.append('Gemini discovery: '+str(e)); print(errors[-1])
+  page=json.loads(get('https://generativelanguage.googleapis.com/v1beta/models?pageSize=100',key=key,timeout=20))
+  discovered=[m['name'] for m in page.get('models',[]) if 'generateContent' in m.get('supportedGenerationMethods',[]) and 'flash' in m['name'] and not any(x in m['name'] for x in ('image','audio','tts','live','embedding','robotics','omni'))]
+  discovered.sort(key=lambda n:(not any(x in n for x in ('preview','experimental','exp-')),n),reverse=True)
+  names.extend(discovered)
+ except Exception as e: errors.append('Gemini discovery: '+str(e))
+ names.extend(['models/gemini-3-flash-preview','models/gemini-2.5-flash-lite','models/gemini-2.5-flash'])
+ for candidate in list(dict.fromkeys(names))[:6]:
+  try:
+   r=json.loads(get('https://generativelanguage.googleapis.com/v1beta/'+candidate+':generateContent',{'contents':[{'parts':[{'text':prompt}]}],'generationConfig':{'responseMimeType':'application/json'}},key,timeout=65))
+   raw=''.join(p.get('text','') for p in r['candidates'][0]['content']['parts'] if not p.get('thought'))
+   result=json.loads(raw)
+   if not isinstance(result.get('summary'),str) or not result['summary'].strip(): raise ValueError('Missing summary')
+   ai=result; model=candidate; print('Gemini model:',model); break
+  except urllib.error.HTTPError as e:
+   errors.append(candidate+': HTTP '+str(e.code)); print(errors[-1])
+   if e.code in (401,403): break
+  except Exception as e: errors.append(candidate+': '+str(e))
  if ai is None:
   ai={'summary':'Analiza Gemini niedostępna. Dane cenowe i scenariusze statystyczne pozostają aktualne; brak oceny AI. Szczegóły: '+ '; '.join(errors),'news':[]}
   model='unavailable'
 
+ # Independent headline radar: candidates, not verified scheduled events.
+ if ai is None or model=='unavailable':
+  pattern=r"\b(?:plans? to|set to|scheduled|expected to|will vote|will meet|will announce|upcoming|to announce|to meet|to vote|to launch|to buy|to sell|deadline|due to release)\b"
+  for n in news:
+   if re.search(pattern,n['title'],re.I):
+    events.append(dict(date='Termin nieustalony',title=n['title'],source=n['source'],link=n['link'],status='Kandydat z nagłówka – do weryfikacji',importance='Nieocenione',analysis='Automatycznie wykryta zapowiedź. Brak oceny AI; sprawdź źródło.'))
  original_news=[dict(n) for n in news]
  for n in (ai.get('news') or []):
   if not isinstance(n,dict): continue
@@ -147,7 +151,7 @@ def main():
   events.append(dict(date=date or 'Termin nieustalony',title=e['title'],source=n['source'],link=n['link'],status='Zapowiedź medialna – do weryfikacji',importance=str(e.get('importance','Nieocenione')),analysis=str(e.get('analysis',''))+' | Dowód: '+evidence))
  events.sort(key=lambda e:e['date'])
  for i,e in enumerate(events): e['id']=i
- print('ENGINE 0.9 | news:',len(news),'events:',len(events),'errors:',errors)
- snapshot=dict(events=events,events_status='Silnik 0.9: kalendarze BLS/FED oraz zapowiedzi z wiadomości. Horyzont 90 dni i terminy nieustalone. Brak wpisów nie oznacza braku wydarzeń. Model: '+str(model)+'; błędy źródeł: '+('; '.join(errors) or 'brak')+'',schema=1,date=now.isoformat(),price=price,candles=candles,scenarios=scenarios,summary=ai['summary'],news=news,errors=errors,model=model)
+ print('ENGINE 0.9.3 | news:',len(news),'events:',len(events),'errors:',errors)
+ snapshot=dict(events=events,events_status='Silnik 0.9.3: kalendarze BLS/FED oraz zapowiedzi z wiadomości. Horyzont 90 dni i terminy nieustalone. Brak wpisów nie oznacza braku wydarzeń. Model: '+str(model)+'; błędy źródeł: '+('; '.join(errors) or 'brak')+'',schema=1,date=now.isoformat(),price=price,candles=candles,scenarios=scenarios,summary=ai['summary'],news=news,errors=errors,model=model)
  Path('snapshot.json').write_text(json.dumps(snapshot,ensure_ascii=False,allow_nan=False),encoding='utf-8')
 if __name__=='__main__': main()
