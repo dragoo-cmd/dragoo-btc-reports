@@ -324,8 +324,12 @@ def main():
  snapshot['correlations']=correlations([r for r in candles if r[0]//86400<int(now.timestamp())//86400],snapshot['gold'].get('candles',[]))
  snapshot['correlations']['history_source']=snapshot['gold'].get('history_source')
  snapshot['energy']=energy_market(now,previous,errors)
- print('ENGINE 1.7.1 | news:',len(news),'events:',len(events),'errors:',errors)
- Path('snapshot.json').write_text(json.dumps(snapshot,ensure_ascii=False,allow_nan=False),encoding='utf-8')
+ print('ENGINE 1.7.2 | news:',len(news),'events:',len(events),'errors:',errors)
+ payload=json.dumps(snapshot,ensure_ascii=False,allow_nan=False)
+ Path('snapshot.json.tmp').write_text(payload,encoding='utf-8')
+ Path('snapshot.json.tmp').replace('snapshot.json')
+ saved=json.loads(Path('snapshot.json').read_text(encoding='utf-8'))
+ print('Snapshot verified:',len(payload.encode('utf-8')),'bytes; energy:',[(k,v.get('price')) for group in ('oil','fuels') for k,v in saved['energy'][group].items()])
 def predictive(ai,now,price,news,events,min_move=3):
  out=[]
  raw=ai.get('predictive',[])
