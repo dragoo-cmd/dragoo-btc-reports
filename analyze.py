@@ -25,7 +25,7 @@ def calendar(now, errors):
    stamp=fields.get('DTSTART','')[:8]; title=fields.get('SUMMARY','').replace('\\,',',')
    if not re.fullmatch(r'\d{8}',stamp): continue
    date=datetime.datetime.strptime(stamp,'%Y%m%d').date()
-   if not 0<=(date-now.date()).days<=365: continue
+   if not 0<=(date-now.date()).days<=30: continue
    if not any(k in title.lower() for k in ('consumer price','employment situation','producer price','job openings','employment cost')): continue
    title=next((v for k,v in {'consumer price':'Indeks cen konsumpcyjnych (CPI)','producer price':'Indeks cen producentów (PPI)','employment situation':'Raport o zatrudnieniu','job openings':'Oferty pracy (JOLTS)','employment cost':'Indeks kosztów zatrudnienia'}.items() if k in title.lower()),title)
    events.append(dict(date=date.isoformat(),title=title,source='BLS',link='https://www.bls.gov/schedule/',status='Zaplanowane',importance='Nieocenione'))
@@ -39,7 +39,7 @@ def calendar(now, errors):
    for month,days in re.findall(r'fomc-meeting__month[^>]*>\s*([A-Za-z]+)\s*</[^>]+>.*?fomc-meeting__date[^>]*>\s*(\d+(?:\s*[-–]\s*\d+)?)',section,re.S):
     try: date=datetime.datetime.strptime(f'{year.group(1)} {month} {re.split("[-–]",days)[-1].strip()}', '%Y %B %d').date()
     except ValueError: continue
-    if 0<=(date-now.date()).days<=365: events.append(dict(date=date.isoformat(),title='Decyzja FOMC',source='FED',link='https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm',status='Zaplanowane',importance='Wysokie'))
+    if 0<=(date-now.date()).days<=30: events.append(dict(date=date.isoformat(),title='Decyzja FOMC',source='FED',link='https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm',status='Zaplanowane',importance='Wysokie'))
  except Exception as e: errors.append('FED calendar: '+type(e).__name__)
  return sorted(events,key=lambda e:e['date'])[:100]
 
@@ -159,7 +159,7 @@ def main():
   'prognozą AI. Dodaj pole events: lista obiektów id, title (polski), analysis (warunki '
   'wzrostu i spadku BTC oraz niepewność), importance (wysokie/średnie/niskie). Oceniaj '
   'Oceń każde oficjalne wydarzenie, także PPI, CPI i decyzje stóp. Nie zmieniaj tożsamości wydarzenia ani jego źródła. Tłumacz wszystkie tytuły wiadomości. Oceniaj tylko przekazane wydarzenia. Dodaj news_events: lista obiektów news_id, title, date '
-  '(YYYY-MM-DD wyłącznie jeśli jawnie wynika z wiadomości, inaczej pusty tekst), '
+  '(YYYY-MM-DD wyłącznie jeśli jawnie wynika z wiadomości i przypada w ciągu 30 dni; pomiń wydarzenia bez daty), '
   'evidence (dosłowny fragment tytułu lub opisu potwierdzający przyszłe wydarzenie), '
   'analysis (mechanizm wpływu i warunki wzrostu/spadku), importance, status (zapowiedź '
   'lub niepotwierdzone). Szukaj przyszłych decyzji, głosowań, zakupów, publikacji, '
@@ -231,8 +231,8 @@ def main():
   if evidence.casefold() not in (original['title']+' '+original['description']).casefold(): continue
   date=e.get('date','')
   try:
-   if date and not 0<=(datetime.date.fromisoformat(date)-now.date()).days<=365: continue
-  except (ValueError,TypeError): date=''
+   if not date or not 0<=(datetime.date.fromisoformat(date)-now.date()).days<=30: continue
+  except (ValueError,TypeError): continue
   if not isinstance(e.get('title'),str): continue
   events.append(dict(date=date or 'Termin nieustalony',title=e['title'],source=n['source'],link=n['link'],status='Zapowiedź medialna – do weryfikacji',importance=str(e.get('importance','Nieocenione')),analysis=str(e.get('analysis',''))+' | Dowód: '+evidence))
  events=list({(e['link'],e['date']):e for e in events}.values())
@@ -243,8 +243,8 @@ def main():
     e['importance']='wysokie'; e['analysis']='Ocena regułowa: odczyt powyżej oczekiwań może zwiększyć presję spadkową; poniżej oczekiwań może wspierać BTC.'
   e['id']=i
   e['importance_score']={'wysokie':8,'średnie':5,'niskie':2}.get(e.get('importance','').lower())
- print('ENGINE 1.5 | news:',len(news),'events:',len(events),'errors:',errors)
- snapshot=dict(events=events,events_status='Silnik 1.5: kalendarze BLS/FED oraz zapowiedzi z wiadomości. Horyzont 365 dni i terminy nieustalone. Brak wpisów nie oznacza braku wydarzeń. Model: '+str(model)+'; błędy źródeł: '+('; '.join(errors) or 'brak')+'',schema=1,date=now.isoformat(),price=price,candles=candles,scenarios=scenarios,summary=ai['summary'],news=news,errors=errors,model=model)
+ print('ENGINE 1.5.1 | news:',len(news),'events:',len(events),'errors:',errors)
+ snapshot=dict(events=events,events_status='Silnik 1.5.1: kalendarze BLS/FED oraz zapowiedzi z wiadomości. Horyzont 30 dni. Brak wpisów nie oznacza braku wydarzeń. Model: '+str(model)+'; błędy źródeł: '+('; '.join(errors) or 'brak')+'',schema=1,date=now.isoformat(),price=price,candles=candles,scenarios=scenarios,summary=ai['summary'],news=news,errors=errors,model=model)
  snapshot.update(intelligence(ai, now, price, candles, news))
  snapshot['news']=[n for n in news if n.get('importance_score',0)>=5 and n.get('analysis') and n.get('impact') in ('wzrostowy','spadkowy','neutralny')]
  snapshot['news'].sort(key=lambda n:n.get('importance_score',0),reverse=True)
@@ -332,6 +332,6 @@ def intelligence(ai, now, price, candles, news):
   if not any(h.get('issued')==now.date().isoformat() and h.get('days')==f['days'] for h in history):
    history.append(dict(f,issued=now.date().isoformat(),target=(now.date()+datetime.timedelta(days=f['days'])).isoformat()))
  history=history[-2000:]; evaluated=[h['error_pct'] for h in history if 'error_pct' in h]
- return dict(engine='1.5',scores=scores,score=round(total) if coverage==100 else None,score_coverage=coverage,ai_forecasts=forecasts,forecast_history=history,accuracy={'count':len(evaluated),'mape':round(statistics.mean(evaluated),2) if evaluated else None})
+ return dict(engine='1.5.1',scores=scores,score=round(total) if coverage==100 else None,score_coverage=coverage,ai_forecasts=forecasts,forecast_history=history,accuracy={'count':len(evaluated),'mape':round(statistics.mean(evaluated),2) if evaluated else None})
 
 if __name__=='__main__': main()
