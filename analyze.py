@@ -324,7 +324,9 @@ def main():
  snapshot['correlations']=correlations([r for r in candles if r[0]//86400<int(now.timestamp())//86400],snapshot['gold'].get('candles',[]))
  snapshot['correlations']['history_source']=snapshot['gold'].get('history_source')
  snapshot['energy']=energy_market(now,previous,errors)
- print('ENGINE 1.7.2 | news:',len(news),'events:',len(events),'errors:',errors)
+ snapshot['adaptive']=adaptive_market(now,snapshot,previous)
+ snapshot['opportunities']=opportunity_market(now,previous,errors)
+ print('ENGINE 1.8.0 | news:',len(news),'events:',len(events),'errors:',errors)
  payload=json.dumps(snapshot,ensure_ascii=False,allow_nan=False)
  Path('snapshot.json.tmp').write_text(payload,encoding='utf-8')
  Path('snapshot.json.tmp').replace('snapshot.json')
@@ -631,5 +633,53 @@ def energy_market(now, previous, errors):
  out['status']='Tryb obserwacji. Brak zweryfikowanych dziennych cen detalicznych; prognozy i alerty wyłączone.'
  print('Energy oil:',[(k,v.get('date')) for k,v in out['oil'].items()],'retail alerts: disabled')
  return out
+
+def adaptive_market(now, snapshot, previous):
+ old=previous.get('adaptive',{}); ledger=old.get('ledger',[]); today=now.date().isoformat()
+ for h in ledger:
+  if h.get('actual') is not None: continue
+  asset=snapshot if h['asset']=='BTC' else snapshot.get('gold',{})
+  if h['asset']=='XAU' and (asset.get('history_proxy') or h.get('proxy')): continue
+  for r in asset.get('candles',[]):
+   d=datetime.datetime.fromtimestamp(r[0],datetime.timezone.utc).date().isoformat()
+   if d==h['target'] and d<today:
+    h['actual']=r[4]; break
+ for name,asset in [('BTC',snapshot),('XAU',snapshot.get('gold',{}))]:
+  price=asset.get('price')
+  if not price or asset.get('stale'): continue
+  for f in asset.get('ai_forecasts',[]):
+   ident=f'{name}:{today}:{f["days"]}'
+   if any(h['id']==ident for h in ledger): continue
+   ledger.append(dict(id=ident,asset=name,issued=now.isoformat(),target=(now.date()+datetime.timedelta(days=f['days'])).isoformat(),price=price,forecast=f,proxy=bool(asset.get('history_proxy')),model=snapshot.get('model')))
+ stats={}
+ for name in ('BTC','XAU'):
+  rows=[h for h in ledger if h['asset']==name and h.get('actual') and not h.get('proxy')]; errors=[]; hits=[]; baseline=[]
+  for h in rows:
+   f=h['forecast']; k=max(('bear','base','bull'),key=lambda k:f['p_'+k]); pred=f[k]; actual=h['actual']; p=h['price']; errors.append(abs(pred/actual-1)*100); baseline.append(abs(p/actual-1)*100); hits.append((pred>p)==(actual>p) if pred!=p and actual!=p else pred==actual)
+  stats[name]=dict(count=len(rows),direction=100*sum(hits)/len(hits) if hits else None,mape=statistics.mean(errors) if errors else None,baseline=statistics.mean(baseline) if baseline else None)
+ return dict(ledger=ledger,stats=stats,status='Gromadzenie danych; zmiany wag wymagają walidacji poza próbą. Prognozy referencyjne NBP nie są rozliczane jako spot.')
+
+def opportunity_market(now, previous, errors):
+ old=previous.get('opportunities',{})
+ try:
+  if (now-datetime.datetime.fromisoformat(old['date'])).total_seconds()<21600: return old
+ except (KeyError,ValueError,TypeError): pass
+ try:
+  products=json.loads(get('https://api.exchange.coinbase.com/products',timeout=15)); eligible={p['base_currency'] for p in products if p.get('quote_currency')=='USD' and p.get('status')=='online' and not p.get('trading_disabled')}
+  rows=json.loads(get('https://api.coingecko.com/api/v3/coins/markets?vs_currency=usd&order=market_cap_desc&per_page=250&page=1&sparkline=false&price_change_percentage=7d',timeout=20)); groups={k:[] for k in ('Zaufane','Zrównoważone','Agresywne','Ekstremalne')}
+  counts={}
+  for r in rows: counts[r['symbol'].upper()]=counts.get(r['symbol'].upper(),0)+1
+  for r in rows:
+   symbol=r['symbol'].upper(); cap=r.get('market_cap') or 0; vol=r.get('total_volume') or 0; price=r.get('current_price') or 0
+   if symbol not in eligible or counts[symbol]!=1 or min(cap,vol,price)<=0 or symbol in ('USDC','USDT','DAI','USDS','PYUSD','EURC','WBTC','CBTC','CBBTC'): continue
+   group='Zaufane' if cap>=10e9 else 'Zrównoważone' if cap>=1e9 else 'Agresywne' if cap>=100e6 else 'Ekstremalne'
+   fdv=r.get('fully_diluted_valuation'); ratio=min(1,cap/fdv) if fdv and fdv>0 else None
+   if ratio is None or vol/cap<.005: continue
+   score=round(50*min(1,vol/cap/.15)+50*ratio)
+   groups[group].append(dict(symbol=symbol,name=r['name'],price=price,cap=cap,volume=vol,fdv=fdv,score=score,change=r.get('price_change_percentage_7d_in_currency'),reason='Ranking wstępny: obrót globalny i relacja kapitalizacji do FDV. Brak weryfikacji zespołu, unlocków i katalizatorów; nie jest rekomendacją.'))
+  for k in groups: groups[k]=sorted(groups[k],key=lambda x:x['score'],reverse=True)[:6]
+  return dict(date=now.isoformat(),groups=groups,status='Skan wstępny Coinbase USD / CoinGecko. Dopasowanie symboli nie potwierdza tożsamości tokena ani dostępności regionalnej.',stale=False)
+ except Exception as e:
+  errors.append('Opportunity: '+type(e).__name__); return dict(old,stale=True,status='Brak aktualnego skanu; '+type(e).__name__)
 
 if __name__=='__main__': main()
