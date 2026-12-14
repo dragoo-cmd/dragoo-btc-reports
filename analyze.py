@@ -286,7 +286,7 @@ def main():
     e['importance']='wysokie'; e['analysis']='Ocena regułowa: odczyt powyżej oczekiwań może zwiększyć presję spadkową; poniżej oczekiwań może wspierać BTC.'
   e['id']=i
   e['importance_score']={'wysokie':8,'średnie':5,'niskie':2}.get(e.get('importance','').lower())
- snapshot=dict(events=events,events_status='Silnik 1.6.6: kalendarze BLS/FED/BEA/EBC oraz zapowiedzi z wiadomości. Horyzont 30 dni. Brak wpisów nie oznacza braku wydarzeń. Model: '+str(model)+'; błędy źródeł: '+('; '.join(errors) or 'brak')+'',schema=1,date=now.isoformat(),price=price,candles=candles,scenarios=scenarios,summary=ai['summary'],news=news,errors=errors,model=model)
+ snapshot=dict(events=events,events_status='Silnik 1.9.0: kalendarze BLS/FED/BEA/EBC oraz zapowiedzi z wiadomości. Horyzont 30 dni. Brak wpisów nie oznacza braku wydarzeń. Model: '+str(model)+'; błędy źródeł: '+('; '.join(errors) or 'brak')+'',schema=1,date=now.isoformat(),price=price,candles=candles,scenarios=scenarios,summary=ai['summary'],news=news,errors=errors,model=model)
  snapshot.update(intelligence(ai, now, price, candles, news))
  snapshot['news']=[n for n in news if n.get('importance_score',0)>=5 and n.get('analysis') and n.get('impact') in ('wzrostowy','spadkowy','neutralny')]
  snapshot['news'].sort(key=lambda n:n.get('importance_score',0),reverse=True)
@@ -324,9 +324,9 @@ def main():
  snapshot['correlations']=correlations([r for r in candles if r[0]//86400<int(now.timestamp())//86400],snapshot['gold'].get('candles',[]))
  snapshot['correlations']['history_source']=snapshot['gold'].get('history_source')
  snapshot['energy']=energy_market(now,previous,errors)
- snapshot['adaptive']=adaptive_market(now,snapshot,previous)
+ snapshot['adaptive']=adaptive_market(now,snapshot,previous,hourly)
  snapshot['opportunities']=opportunity_market(now,previous,errors,model,key)
- print('ENGINE 1.8.3 | news:',len(news),'events:',len(events),'errors:',errors)
+ print('ENGINE 1.9.0 | news:',len(news),'events:',len(events),'errors:',errors)
  payload=json.dumps(snapshot,ensure_ascii=False,allow_nan=False)
  Path('snapshot.json.tmp').write_text(payload,encoding='utf-8')
  Path('snapshot.json.tmp').replace('snapshot.json')
@@ -388,7 +388,7 @@ def intelligence(ai, now, price, candles, news, asset="btc"):
   if not any(h.get('issued')==now.date().isoformat() and h.get('days')==f['days'] for h in history):
    history.append(dict(f,issued=now.date().isoformat(),target=(now.date()+datetime.timedelta(days=f['days'])).isoformat()))
  history=history[-2000:]; evaluated=[h['error_pct'] for h in history if 'error_pct' in h]
- return dict(engine='1.6.6',scores=scores,score=round(total) if coverage==100 else None,score_coverage=coverage,ai_forecasts=forecasts,forecast_history=history,accuracy={'count':len(evaluated),'mape':round(statistics.mean(evaluated),2) if evaluated else None})
+ return dict(engine='1.9.0',scores=scores,score=round(total) if coverage==100 else None,score_coverage=coverage,ai_forecasts=forecasts,forecast_history=history,accuracy={'count':len(evaluated),'mape':round(statistics.mean(evaluated),2) if evaluated else None})
 
 
 def correlations(btc,gold):
@@ -634,35 +634,51 @@ def energy_market(now, previous, errors):
  print('Energy oil:',[(k,v.get('date')) for k,v in out['oil'].items()],'retail alerts: disabled')
  return out
 
-def adaptive_market(now, snapshot, previous):
- old=previous.get('adaptive',{}); ledger=old.get('ledger',[]); today=now.date().isoformat()
+def adaptive_market(now, snapshot, previous, hourly):
+ # Archive is separate from the mobile report; migrate legacy entries without rewriting them.
+ path=Path('forecast_archive.json')
+ if path.exists(): ledger=json.loads(path.read_text())
+ else: ledger=previous.get('adaptive',{}).get('ledger',[])
+ ids={h['id'] for h in ledger}; utc=datetime.timezone.utc
  for h in ledger:
-  if h.get('actual') is not None: continue
-  asset=snapshot if h['asset']=='BTC' else snapshot.get('gold',{})
-  if h['asset']=='XAU' and (asset.get('history_proxy') or h.get('proxy')): continue
-  for r in asset.get('candles',[]):
-   d=datetime.datetime.fromtimestamp(r[0],datetime.timezone.utc).date().isoformat()
-   if d==h['target'] and d<today:
-    h['actual']=r[4]; break
+  if h.get('actual') is not None or not h.get('target_ts'): continue
+  target=h['target_ts']
+  if now.timestamp()<target: continue
+  if h['asset']=='BTC': samples=[(r[0]+3600,r[4]) for r in hourly if r[0]+3600<=now.timestamp()]
+  else: samples=snapshot.get('gold',{}).get('quote_samples',[])
+  matches=[(t,v) for t,v in samples if target<=t<=target+3600 and v>0]
+  if matches: h['actual_ts'],h['actual']=min(matches)
  for name,asset in [('BTC',snapshot),('XAU',snapshot.get('gold',{}))]:
   price=asset.get('price')
   if not price or asset.get('stale'): continue
   for f in asset.get('ai_forecasts',[]):
-   ident=f'{name}:{today}:{f["days"]}'
-   if any(h['id']==ident for h in ledger): continue
-   ledger.append(dict(id=ident,asset=name,issued=now.isoformat(),target=(now.date()+datetime.timedelta(days=f['days'])).isoformat(),price=price,forecast=f,proxy=bool(asset.get('history_proxy')),model=snapshot.get('model')))
+   ident=f'{name}:{now.strftime("%Y-%m-%dT%H")}:{f["days"]}'
+   if ident in ids: continue
+   ledger.append(dict(id=ident,asset=name,issued=now.isoformat(),target_ts=int(now.timestamp()+86400*f['days']),price=price,forecast=f,proxy=bool(asset.get('history_proxy')),model=snapshot.get('model'),engine='1.9.0',scores=asset.get('scores',{})))
+   ids.add(ident)
+ def measure(rows):
+  errors=[]; hits=[]; baseline=[]; brier=[]; bins={}; challenger=[]
+  for h in rows:
+   f=h['forecast']; k=max(('bear','base','bull'),key=lambda k:f['p_'+k]); pred=f[k]; actual=h['actual']; p=h['price']
+   errors.append(abs(pred/actual-1)*100); baseline.append(abs(p/actual-1)*100); hits.append((pred>p)-(pred<p)==(actual>p)-(actual<p))
+   # Define scenario classes by midpoint boundaries between predicted prices.
+   outcome='bear' if actual<(f['bear']+f['base'])/2 else 'bull' if actual>(f['base']+f['bull'])/2 else 'base'
+   brier.append(sum((f['p_'+j]/100-int(j==outcome))**2 for j in ('bear','base','bull')))
+   prob=f['p_'+k]; bucket=str(min(90,int(prob//10)*10)); bins.setdefault(bucket,[]).append((prob,int(k==outcome)))
+   challenger.append(abs(sum(f[j]*f['p_'+j]/100 for j in ('bear','base','bull'))/actual-1)*100)
+  mean=lambda x: round(statistics.mean(x),4) if x else None
+  return dict(count=len(rows),direction=mean([100*x for x in hits]),mape=mean(errors),baseline=mean(baseline),brier=mean(brier),weighted_mape=mean(challenger),calibration={k:dict(count=len(v),predicted=mean([x[0] for x in v]),observed=mean([100*x[1] for x in v])) for k,v in bins.items()})
  stats={}
  for name in ('BTC','XAU'):
-  rows=[h for h in ledger if h['asset']==name and h.get('actual') and not h.get('proxy')]; errors=[]; hits=[]; baseline=[]
-  for h in rows:
-   f=h['forecast']; k=max(('bear','base','bull'),key=lambda k:f['p_'+k]); pred=f[k]; actual=h['actual']; p=h['price']; errors.append(abs(pred/actual-1)*100); baseline.append(abs(p/actual-1)*100); hits.append((pred>p)==(actual>p) if pred!=p and actual!=p else pred==actual)
-  stats[name]=dict(count=len(rows),direction=100*sum(hits)/len(hits) if hits else None,mape=statistics.mean(errors) if errors else None,baseline=statistics.mean(baseline) if baseline else None)
- return dict(ledger=ledger,stats=stats,status='Gromadzenie danych; zmiany wag wymagają walidacji poza próbą. Prognozy referencyjne NBP nie są rozliczane jako spot.')
+  rows=[h for h in ledger if h['asset']==name and h.get('actual') and h.get('target_ts')]
+  stats[name]=measure(rows); stats[name]['horizons']={str(d):measure([h for h in rows if h['forecast']['days']==d]) for d in (1,3,7,14,30,60,90)}
+ tmp=path.with_suffix('.tmp'); tmp.write_text(json.dumps(ledger,ensure_ascii=False,allow_nan=False)); tmp.replace(path)
+ return dict(ledger=ledger[-100:],total=len(ledger),stats=stats,status='Archiwum godzinowe UTC; starsze prognozy zachowane, lecz nie mieszane z nową metodą. Złoto rozliczane z rzeczywistych kwotowań spot. Brak automatycznej zmiany wag; porównanie modeli w trybie obserwacji.')
 
 def opportunity_market(now, previous, errors, model=None, key=None):
  old=previous.get('opportunities',{})
  try:
-  if old.get('revision')==3 and (now-datetime.datetime.fromisoformat(old['date'])).total_seconds()<21600: return old
+  if old.get('revision')==4 and (now-datetime.datetime.fromisoformat(old['date'])).total_seconds()<21600: return old
  except (KeyError,ValueError,TypeError): pass
  try:
   products=json.loads(get('https://api.exchange.coinbase.com/products',timeout=15)); eligible={p['base_currency'] for p in products if p.get('quote_currency')=='USD' and p.get('status')=='online' and not p.get('trading_disabled')}
@@ -708,10 +724,17 @@ def enrich_opportunities(now, groups, old, errors, model, key):
    if not math.isfinite(sigma) or sigma<=0: continue
    # Zero-drift log-return model, illustrative normal quantile bands, not calibrated.
    x['scenarios']=[dict(days=d,bear=round(100*math.expm1(-sigma*math.sqrt(d)),2),base=0,bull=round(100*math.expm1(sigma*math.sqrt(d)),2)) for d in (7,30,90)]
+   volumes=[float(c[5]) for c in candles if c[0]+86400<=now.timestamp() and len(c)>5]
+   avg=statistics.mean(volumes[-31:-1]) if len(volumes)>=31 else 0
+   vr=volumes[-1]/avg if avg>0 else None
+   changes=[b-a for a,b in zip(closes[-15:-1],closes[-14:])]; gains=sum(max(0,v) for v in changes); losses=sum(max(0,-v) for v in changes)
+   rsi=100*gains/(gains+losses) if gains+losses else 50
+   ma=statistics.mean(closes[-30:]); x['signals']=dict(volume_ratio=vr,rsi=rsi,ma30=ma,drawdown=100*(closes[-1]/max(closes[-90:])-1),relative_ma=100*(closes[-1]/ma-1))
+   x['risk_note']='FDV: '+('duża różnica podaży' if x['cap']/x['fdv']<.5 else 'mniejsza różnica podaży')+'; koncentracja, audyt i unlocki: brak danych.'
    x['scenario_note']='Model zmienności historycznej, bez trendu; orientacyjne scenariusze ±1 odchylenie standardowe, bez skalibrowanych prawdopodobieństw.'
    for f in x['scenarios']:
     uid=ident+':'+now.date().isoformat()+':'+str(f['days'])
-    if not any(h['id']==uid for h in ledger): ledger.append(dict(id=uid,coin=ident,symbol=symbol,group=group,issued=now.isoformat(),target=(now.date()+datetime.timedelta(days=f['days'])).isoformat(),price=closes[-1],scenario=f))
+    if not any(h['id']==uid for h in ledger): ledger.append(dict(id=uid,coin=ident,symbol=symbol,group=group,issued=now.isoformat(),target=(now.date()+datetime.timedelta(days=f['days'])).isoformat(),price=x['price'],scenario=f))
   except Exception as e: errors.append('Opportunity history '+symbol+': '+type(e).__name__)
  # Resolve matured forecasts even when the candidate drops out of ranking.
  pending={h['symbol'] for h in ledger if 'actual' not in h and h['target']<now.date().isoformat()}
@@ -725,7 +748,7 @@ def enrich_opportunities(now, groups, old, errors, model, key):
  stats={}
  for group in groups:
   rows=[h for h in ledger if h['group']==group and h.get('actual') is not None]
-  stats[group]=dict(count=len(rows),mean_return=round(statistics.mean(100*(h['actual']/h['price']-1) for h in rows),2) if rows else None)
- return dict(revision=3,date=now.isoformat(),groups=groups,ledger=ledger,stats=stats,stale=False,status='Ranking ilościowy; opis produktu z CoinGecko nie jest niezależnym audytem. Dopasowanie symboli nie potwierdza tożsamości ani dostępności regionalnej. Katalizatory i unlocki: brak zweryfikowanego źródła.')
+  returns=[100*(h['actual']/h['price']-1) for h in rows]; stats[group]=dict(count=len(rows),mean_return=round(statistics.mean(returns),2) if rows else None,win_rate=100*sum(v>0 for v in returns)/len(returns) if returns else None)
+ return dict(revision=4,date=now.isoformat(),groups=groups,ledger=ledger,stats=stats,stale=False,status='Ranking ilościowy; opis produktu z CoinGecko nie jest niezależnym audytem. Dopasowanie symboli nie potwierdza tożsamości ani dostępności regionalnej. Katalizatory i unlocki: brak zweryfikowanego źródła.')
 
 if __name__=='__main__': main()
