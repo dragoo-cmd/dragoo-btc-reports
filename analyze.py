@@ -286,7 +286,7 @@ def main():
     e['importance']='wysokie'; e['analysis']='Ocena regułowa: odczyt powyżej oczekiwań może zwiększyć presję spadkową; poniżej oczekiwań może wspierać BTC.'
   e['id']=i
   e['importance_score']={'wysokie':8,'średnie':5,'niskie':2}.get(e.get('importance','').lower())
- snapshot=dict(events=events,events_status='Silnik 1.9.3: kalendarze BLS/FED/BEA/EBC oraz zapowiedzi z wiadomości. Horyzont 30 dni. Brak wpisów nie oznacza braku wydarzeń. Model: '+str(model)+'; błędy źródeł: '+('; '.join(errors) or 'brak')+'',schema=1,date=now.isoformat(),price=price,candles=candles,scenarios=scenarios,summary=ai['summary'],news=news,errors=errors,model=model)
+ snapshot=dict(events=events,events_status='Silnik 1.9.4: kalendarze BLS/FED/BEA/EBC oraz zapowiedzi z wiadomości. Horyzont 30 dni. Brak wpisów nie oznacza braku wydarzeń. Model: '+str(model)+'; błędy źródeł: '+('; '.join(errors) or 'brak')+'',schema=1,date=now.isoformat(),price=price,candles=candles,scenarios=scenarios,summary=ai['summary'],news=news,errors=errors,model=model)
  snapshot.update(intelligence(ai, now, price, candles, news))
  snapshot['news']=[n for n in news if n.get('importance_score',0)>=5 and n.get('analysis') and n.get('impact') in ('wzrostowy','spadkowy','neutralny')]
  snapshot['news'].sort(key=lambda n:n.get('importance_score',0),reverse=True)
@@ -330,7 +330,8 @@ def main():
  except Exception as e:
   errors.append('Error learning: '+type(e).__name__); snapshot['error_learning']=previous.get('error_learning',{})
  snapshot['opportunities']=opportunity_market(now,previous,errors,model,key)
- print('ENGINE 1.9.3 | news:',len(news),'events:',len(events),'errors:',errors)
+ snapshot['learning_pro']=learning_dashboard(snapshot)
+ print('ENGINE 1.9.4 | news:',len(news),'events:',len(events),'errors:',errors)
  payload=json.dumps(snapshot,ensure_ascii=False,allow_nan=False)
  Path('snapshot.json.tmp').write_text(payload,encoding='utf-8')
  Path('snapshot.json.tmp').replace('snapshot.json')
@@ -392,7 +393,7 @@ def intelligence(ai, now, price, candles, news, asset="btc"):
   if not any(h.get('issued')==now.date().isoformat() and h.get('days')==f['days'] for h in history):
    history.append(dict(f,issued=now.date().isoformat(),target=(now.date()+datetime.timedelta(days=f['days'])).isoformat()))
  history=history[-2000:]; evaluated=[h['error_pct'] for h in history if 'error_pct' in h]
- return dict(engine='1.9.3',scores=scores,score=round(total) if coverage==100 else None,score_coverage=coverage,ai_forecasts=forecasts,forecast_history=history,accuracy={'count':len(evaluated),'mape':round(statistics.mean(evaluated),2) if evaluated else None})
+ return dict(engine='1.9.4',scores=scores,score=round(total) if coverage==100 else None,score_coverage=coverage,ai_forecasts=forecasts,forecast_history=history,accuracy={'count':len(evaluated),'mape':round(statistics.mean(evaluated),2) if evaluated else None})
 
 
 def correlations(btc,gold):
@@ -667,7 +668,7 @@ def historical_arena(rows, days):
 
 def historical_learning(now,snapshot,previous,errors):
  old=previous.get('historical_learning',{}); day=now.date().isoformat()
- if old.get('date')==day: return old
+ if old.get('date')==day and old.get('revision')==194: return old
  # Fetch up to ten years of completed BTC daily candles in bounded batches.
  rows=list(snapshot.get('candles',[])); end=now.replace(hour=0,minute=0,second=0,microsecond=0)
  for j in range(15):
@@ -677,7 +678,7 @@ def historical_learning(now,snapshot,previous,errors):
    batch=json.loads(get(url,timeout=12)); rows.extend(r for r in batch if isinstance(r,list) and len(r)>=5 and r[0]+86400<=now.timestamp())
   except Exception as e: errors.append('History BTC: '+type(e).__name__); break
  rows=[r for r in rows if r[0]+86400<=now.timestamp()]
- result=dict(date=day,source='Coinbase daily BTC/USD',observations=len({r[0] for r in rows}),BTC={str(d):historical_arena(rows,d) for d in (1,3,7,14,30,60,90)},XAU={},status='Modele historyczne obserwacyjne; nie zmieniają prognoz AI bez walidacji na bieżących prognozach.')
+ result=dict(revision=194,date=day,source='Coinbase daily BTC/USD',observations=len({r[0] for r in rows}),BTC={str(d):historical_arena(rows,d) for d in (1,3,7,14,30,60,90)},XAU={},status='Modele historyczne obserwacyjne; nie zmieniają prognoz AI bez walidacji na bieżących prognozach.')
  gold=snapshot.get('gold',{})
  if not gold.get('history_proxy') and gold.get('history_source')=='Twelve Data XAU/USD':
   result['XAU']={str(d):historical_arena(gold.get('candles',[]),d) for d in (1,3,7,14,30,60,90)}
@@ -740,7 +741,7 @@ def adaptive_market(now, snapshot, previous, hourly):
    if rule['active'] and not asset.get('history_proxy'):
     for k in ('bear','base','bull'): f[k]*=math.exp(rule['bias'])
     f['reason']=str(f.get('reason',''))+' | Korekta historyczna: '+str(round(100*math.expm1(rule['bias']),2))+'%'
-   ledger.append(dict(raw_forecast=raw,learning=rule,id=ident,asset=name,issued=now.isoformat(),target_ts=int(now.timestamp()+86400*f['days']),price=price,forecast=f,proxy=bool(asset.get('history_proxy')),model=snapshot.get('model'),engine='1.9.3',scores=asset.get('scores',{}),context=dict(news=[{k:n.get(k) for k in ('title','date','link','category')} for n in asset.get('news',[])[:12]],events=[{k:e.get(k) for k in ('title','date','link')} for e in asset.get('events',[])[:10]],historical=snapshot.get('historical_learning',{}).get(name,{}).get(str(f['days']),{}))))
+   ledger.append(dict(raw_forecast=raw,learning=rule,id=ident,asset=name,issued=now.isoformat(),target_ts=int(now.timestamp()+86400*f['days']),price=price,forecast=f,proxy=bool(asset.get('history_proxy')),model=snapshot.get('model'),engine='1.9.4',scores=asset.get('scores',{}),context=dict(news=[{k:n.get(k) for k in ('title','date','link','category')} for n in asset.get('news',[])[:12]],events=[{k:e.get(k) for k in ('title','date','link')} for e in asset.get('events',[])[:10]],historical=snapshot.get('historical_learning',{}).get(name,{}).get(str(f['days']),{}))))
    ids.add(ident)
  def measure(rows):
   errors=[]; hits=[]; baseline=[]; brier=[]; bins={}; challenger=[]
@@ -915,5 +916,29 @@ def error_review(now,snapshot,previous,model,key,errors):
  print('ERROR LEARNING:',len(reviews),'hipotez; bez automatycznej zmiany wag')
  return dict(reviews=reviews,attempt_date=day,status='Hipotezy obserwacyjne, nie instrukcje dla modelu')
 
+
+def learning_dashboard(snapshot):
+ ledger=json.loads(Path('forecast_archive.json').read_text())
+ out=dict(assets={},reviews=len(snapshot.get('error_learning',{}).get('reviews',[])),status='Walidacja modeli obserwacyjnych; automatyczna korekta ceny pozostaje niezależna.')
+ for asset in ('BTC','XAU'):
+  horizons={}
+  for days in (1,3,7,14,30,60,90):
+   rows=[]; last=0
+   for h in sorted(ledger,key=lambda h:h.get('target_ts',0)):
+    if h.get('asset')!=asset or h.get('proxy') or not h.get('actual') or h.get('forecast',{}).get('days')!=days or not h.get('target_ts'): continue
+    if h['target_ts']-days*86400<last: continue
+    f=h.get('raw_forecast',h['forecast']); a=h['actual']; p=h['price']
+    if min(a,p)<=0: continue
+    k=max(('bear','base','bull'),key=lambda k:f['p_'+k]); weighted=sum(f[j]*f['p_'+j]/100 for j in ('bear','base','bull'))
+    rows.append((abs(f[k]/a-1),abs(weighted/a-1),abs(p/a-1))); last=h.get('actual_ts',h['target_ts'])
+   r=dict(count=len(rows),minimum=60,status='Gromadzenie danych',active=False)
+   if len(rows)>=60:
+    cut=int(len(rows)*.7); train=rows[:cut]; test=rows[cut:]; names=('AI','Średnia ważona','Brak zmiany')
+    loss=lambda rr,i:statistics.mean(x[i] for x in rr)
+    winner=min(range(3),key=lambda i:loss(train,i)); base=loss(test,0); val=loss(test,winner)
+    r.update(candidate=names[winner],validation=len(test),baseline=100*base,loss=100*val,passed=winner!=0 and base>0 and val<=base*.95,status='Kandydat obserwacyjny' if winner!=0 and base>0 and val<=base*.95 else 'Brak potwierdzonej przewagi')
+   horizons[str(days)]=r
+  out['assets'][asset]=horizons
+ print('LEARNING PRO:',json.dumps(out,ensure_ascii=False)); return out
 
 if __name__=='__main__': main()
